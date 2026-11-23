@@ -1,49 +1,15 @@
+use std::collections::HashMap;
+use anyhow::{anyhow, bail, Result};
+use ffmpeg_next::{codec, decoder, encoder, filter, format, frame, media, Packet, Rational, Stream};
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::format::context::Output;
-use ffmpeg_next::decoder;
-use ffmpeg_next::encoder;
-use ffmpeg_next::filter;
-use ffmpeg_next::media;
-use ffmpeg_next::codec;
-use ffmpeg_next::frame;
-use ffmpeg_next::Stream;
-use ffmpeg_next::Packet;
-use ffmpeg_next::format::context::common::StreamIter;
-
-use anyhow::anyhow;
-use anyhow::Result;
-
-use std::collections::HashMap;
-use std::collections::HashSet;
-
-/*pub struct ChunkInfo {
-    chunk_start: u32,
-    include: bool,
-}
-
-pub struct VideoChunk {
-    info: ChunkInfo,
-}
-
-pub struct AudioChunk {
-    info: ChunkInfo,
-    volume: f32,
-}
-
-pub struct EditConfig {
-    video_streams: HashMap<usize, Vec<VideoChunk>>,
-    audio_streams: HashMap<usize, Vec<AudioChunk>>,
-
-    max_bytes: Option<u128>,
-}*/
+use ffmpeg_next::Rescale;
 
 pub struct EditConfig {
     pub main_video_stream: Option<usize>,
-
     pub trim_start: Option<f64>,
     pub trim_end: Option<f64>,
-
-    max_bytes: Option<u128>,
+    pub max_bytes: Option<u128>,
 }
 
 impl EditConfig {
@@ -58,131 +24,146 @@ impl EditConfig {
 
     pub fn edit(
         &self,
-        input: Input,
+        mut input: Input,
         output: &mut Output,
-
         stream_volumes: HashMap<usize, f32>,
         global_volume: f32,
     ) -> Result<()> {
-        let video_processor = self.main_video_stream
-                                .and_then(|id| input.stream(id)).as_ref()
-                                .and_then(|stream| VideoProcessor::new(stream).ok());
+        let start = self.trim_start.unwrap_or(0.0);
+        let end = self.trim_end;
+        if !start.is_finite() || start < 0.0 || end.is_some_and(|e| !e.is_finite() || e <= start) {
+            bail!("Invalid trim range");
+        }
 
-        let audio_mixer = AudioMixer::new(
-            input.streams(),
-            &stream_volumes,
-            global_volume
-        ).ok();
+        let mut video = self.main_video_stream.map(|id| -> Result<_> {
+            let stream = input.stream(id).ok_or_else(|| anyhow!("Video stream not found"))?;
+            if stream.parameters().medium() != media::Type::Video {
+                bail!("Selected stream is not video");
+            }
+            VideoProcessor::new(&stream, output, start, end)
+        }).transpose()?;
 
-        let trim_start = self.trim_start.unwrap_or(0.0);
-        let trim_end = self.trim_end.unwrap_or(f64::MAX);
+        let mut audio = AudioMixer::new(&input, output, &stream_volumes, global_volume, start, end)?;
+        if video.is_none() && audio.is_none() {
+            return Ok(());
+        }
 
-        if trim_start > 0.0 {
-            let timestamp = (trim_start * 1_000_000.0) as i64;
-
+        output.write_header()?;
+        if start > 0.0 {
+            let timestamp = (start * ffmpeg_next::ffi::AV_TIME_BASE as f64) as i64;
             input.seek(timestamp, ..timestamp)?;
         }
 
-        let finished = HashSet::new();
-        let relevant_stream_count = 1 + input.streams().into_iter()
-                                            .filter(|s| s.parameters().medium() == media::Type::Audio)
-                                            .len();
-
-                                            
-        fn validate_pts(pts: Option<i64>, min: i64, max: i64) -> bool {
-            let pts = match frame.pts() {
-                None => return false,
-                Some(pts) => pts,
-            };
-
-            if pts < min || max < pts {
-                return false
-            }
-
-            return true
-        }
-
         for (stream, packet) in input.packets() {
-            let tb = stream.time_base();
-            let trim_start_pts = (trim_start * tb.denominator() as f64 / tb.numerator() as f64).ceil() as i64;
-            let trim_end_pts = (trim_end * tb.denominator() as f64 / tb.numerator() as f64).ceil() as i64;
-
-            let packet = match stream.parameters().medium() {
-                media::Type::Audio => {
-                    
+            let id = stream.index();
+            if Some(id) == self.main_video_stream {
+                if let Some(video) = video.as_mut() {
+                    video.packet(&packet, output)?;
                 }
-                media::Type::Video => {
-                    if Some(stream.id()) != self.main_video_stream {
-                        continue
-                    }
-
-                    let frame = video_processor.decode(packet);
-                    if validate_pts(frame.pts(), trim_start_pts, trim_end_pts) {
-                        
-                    }
-                }
-                _ => continue
+            } else if let Some(audio) = audio.as_mut() {
+                audio.packet(id, &packet, output)?;
             }
         }
 
+        if let Some(video) = video.as_mut() {
+            video.finish(output)?;
+        }
+        if let Some(audio) = audio.as_mut() {
+            audio.finish(output)?;
+        }
+        output.write_trailer()?;
         Ok(())
     }
+}
+
+fn write_packets(
+    encoder: &mut codec::encoder::Encoder,
+    stream_index: usize,
+    output: &mut Output,
+) -> Result<()> {
+    let output_tb = output.stream(stream_index)
+        .ok_or_else(|| anyhow!("Output stream missing"))?.time_base();
+    let mut packet = Packet::empty();
+    while encoder.receive_packet(&mut packet).is_ok() {
+        packet.set_stream(stream_index);
+        packet.rescale_ts(encoder.time_base(), output_tb);
+        packet.set_position(-1);
+        packet.write_interleaved(output)?;
+        packet = Packet::empty();
+    }
+    Ok(())
+}
+
+fn use_global_header(output: &Output) -> bool {
+    output.format().flags().contains(format::Flags::GLOBAL_HEADER)
 }
 
 struct VideoProcessor {
     decoder: decoder::Video,
     encoder: encoder::Video,
+    output_index: usize,
+    input_time_base: Rational,
+    start: f64,
+    end: Option<f64>,
 }
 
 impl VideoProcessor {
-    fn new(stream: &Stream) -> Result<Self> {
-        let decoder = codec::context::Context::from_parameters(
-            stream.parameters()
-        )?.decoder().video()?;
+    fn new(stream: &Stream, output: &mut Output, start: f64, end: Option<f64>) -> Result<Self> {
+        let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
+            .decoder().video()?;
+        decoder.set_packet_time_base(stream.time_base());
 
         let codec = encoder::find(stream.parameters().id())
-            .ok_or_else(|| anyhow!("no video encoder found"))?;
-
-        let mut encoder = codec::context::Context::from_parameters(
-            stream.parameters()
-        )?.encoder().video()?;
-
+            .ok_or_else(|| anyhow!("Video encoder unavailable"))?;
+        let mut encoder = codec::context::Context::from_parameters(stream.parameters())?
+            .encoder().video()?;
+        encoder.set_width(decoder.width());
+        encoder.set_height(decoder.height());
+        encoder.set_format(decoder.format());
+        encoder.set_frame_rate(decoder.frame_rate());
+        encoder.set_aspect_ratio(decoder.aspect_ratio());
         encoder.set_time_base(stream.time_base());
-
+        if use_global_header(output) {
+            encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
         let encoder = encoder.open_as(codec)?;
+        let mut out = output.add_stream(codec)?;
+        out.set_parameters(&encoder);
+        out.set_time_base(encoder.time_base());
+        let output_index = out.index();
 
-        Ok(Self {
-            decoder,
-            encoder,
-        })
+        Ok(Self { decoder, encoder, output_index, input_time_base: stream.time_base(), start, end })
     }
 
-    fn decode(&mut self, packet: Packet) -> Result<Vec<frame::Video>> {
-        self.decoder.send_packet(&packet)?;
+    fn packet(&mut self, packet: &Packet, output: &mut Output) -> Result<()> {
+        self.decoder.send_packet(packet)?;
+        self.drain(output)
+    }
 
-        let mut frames = Vec::new();
+    fn drain(&mut self, output: &mut Output) -> Result<()> {
         let mut frame = frame::Video::empty();
-
-        while let Ok(()) = self.decoder.receive_frame(&mut frame) {
-            frames.push(frame);
+        while self.decoder.receive_frame(&mut frame).is_ok() {
+            if let Some(pts) = frame.pts() {
+                let seconds = pts as f64 * f64::from(self.input_time_base);
+                if seconds >= self.start && self.end.is_none_or(|end| seconds < end) {
+                    let offset = (self.start / f64::from(self.input_time_base)).round() as i64;
+                    frame.set_pts(Some((pts - offset).rescale(
+                        self.input_time_base, self.encoder.time_base(),
+                    )));
+                    self.encoder.send_frame(&frame)?;
+                    write_packets(&mut self.encoder, self.output_index, output)?;
+                }
+            }
             frame = frame::Video::empty();
         }
-
-        Ok(frames)
+        Ok(())
     }
 
-    fn encode(&mut self, frame: frame::Video) -> Result<Vec<Packet>> {
-        self.encoder.send_frame(&frame)?;
-
-        let mut packets = Vec::new();
-        let mut packet = Packet::empty();
-
-        while let Ok(()) = self.encoder.receive_packet(&mut packet) {
-            packets.push(packet);
-            packet = Packet::empty();
-        }
-
-        Ok(packets)
+    fn finish(&mut self, output: &mut Output) -> Result<()> {
+        self.decoder.send_eof()?;
+        self.drain(output)?;
+        self.encoder.send_eof()?;
+        write_packets(&mut self.encoder, self.output_index, output)
     }
 }
 
@@ -190,104 +171,134 @@ struct AudioMixer {
     decoders: HashMap<usize, decoder::Audio>,
     graph: filter::Graph,
     encoder: encoder::Audio,
+    output_index: usize,
 }
 
 impl AudioMixer {
-    pub fn new(
-        streams: StreamIter<'_>,
-        stream_volumes: &HashMap<usize, f32>,
+    fn new(
+        input: &Input,
+        output: &mut Output,
+        volumes: &HashMap<usize, f32>,
         global_volume: f32,
-    ) -> Result<Self> {
-        let streams: Vec<_> = streams
-            .filter(|s| s.parameters().medium() == media::Type::Audio)
+        start: f64,
+        end: Option<f64>,
+    ) -> Result<Option<Self>> {
+        let streams: Vec<_> = input.streams()
+            .filter(|s| {
+                s.parameters().medium() == media::Type::Audio
+                    && volumes.get(&s.index()).copied().unwrap_or(1.0) * global_volume != 0.0
+            })
             .collect();
-
-        let first = streams.first()
-            .ok_or_else(|| anyhow!("No audio streams"))?;
+        let Some(first) = streams.first() else { return Ok(None); };
 
         let codec = encoder::find(first.parameters().id())
-            .ok_or_else(|| anyhow!("no audio encoder found"))?;
-
-        let mut encoder = codec::context::Context::from_parameters(
-            first.parameters()
-        )?.encoder().audio()?;
-
-        let rate = encoder.rate() as i32;
-        encoder.set_time_base((1, rate));
-
+            .ok_or_else(|| anyhow!("Audio encoder unavailable"))?;
+        let first_decoder = codec::context::Context::from_parameters(first.parameters())?
+            .decoder().audio()?;
+        let mut encoder = codec::context::Context::from_parameters(first.parameters())?
+            .encoder().audio()?;
+        encoder.set_rate(first_decoder.rate() as i32);
+        encoder.set_format(first_decoder.format());
+        encoder.set_channel_layout(first_decoder.channel_layout());
+        encoder.set_bit_rate(first_decoder.bit_rate());
+        encoder.set_time_base((1, first_decoder.rate() as i32));
+        if use_global_header(output) {
+            encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
         let encoder = encoder.open_as(codec)?;
 
-        let mut graph = filter::Graph::new();
-        let mut decoders = HashMap::new();
-
         let weights = streams.iter()
-            .map(|s| {
-                let volume = stream_volumes
-                    .get(&s.index())
-                    .copied()
-                    .unwrap_or(1.0);
+            .map(|s| (volumes.get(&s.index()).copied().unwrap_or(1.0) * global_volume).to_string())
+            .collect::<Vec<_>>().join(" ");
+        let mut graph = filter::Graph::new();
+        graph.add(&filter::find("amix").unwrap(), "mix", &format!(
+            "inputs={}:weights={weights}:normalize=0:duration=longest", streams.len()
+        ))?;
 
-                (volume * global_volume).to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        graph.add(
-            &filter::find("amix").unwrap(),
-            "mixer",
-            &format!(
-                "inputs={}:weights={}:normalize=0",
-                streams.len(),
-                weights
-            ),
-        )?;
-
+        let mut decoders = HashMap::new();
         for (i, stream) in streams.iter().enumerate() {
             let id = stream.index();
-
-            let decoder = codec::context::Context::from_parameters(
-                stream.parameters()
-            )?.decoder().audio()?;
-
-            let mut source = graph.add(
-                &filter::find("abuffer").unwrap(),
-                &format!("audio_{id}"),
-                &format!(
-                    "time_base={}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
-                    stream.time_base(),
-                    decoder.rate(),
-                    decoder.format().name(),
-                    decoder.channel_layout().bits(),
-                ),
-            )?;
-
-            source.link(
-                0,
-                &mut graph.get("mixer").unwrap(),
-                i as _,
+            let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
+                .decoder().audio()?;
+            decoder.set_packet_time_base(stream.time_base());
+            let args = format!(
+                "time_base={}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
+                stream.time_base(), decoder.rate(), decoder.format().name(),
+                decoder.channel_layout().bits(),
             );
-
+            let name = format!("audio_{id}");
+            graph.add(&filter::find("abuffer").unwrap(), &name, &args)?;
+            graph.get(&name).unwrap().link(0, &mut graph.get("mix").unwrap(), i as _);
             decoders.insert(id, decoder);
         }
 
-        let mut sink = graph.add(
-            &filter::find("abuffersink").unwrap(),
-            "out",
-            "",
-        )?;
-
-        sink.set_sample_rate(encoder.rate());
-        sink.set_sample_format(encoder.format());
-        sink.set_channel_layout(encoder.channel_layout());
-
-        graph.get("mixer").unwrap().link(0, &mut sink, 0);
-
+        let trim = match end {
+            Some(end) => format!("start={start}:end={end}"),
+            None => format!("start={start}"),
+        };
+        graph.add(&filter::find("atrim").unwrap(), "trim", &trim)?;
+        graph.add(&filter::find("asetpts").unwrap(), "pts", &format!("expr=PTS-{start}/TB"))?;
+        graph.add(&filter::find("abuffersink").unwrap(), "out", "")?;
+        graph.get("mix").unwrap().link(0, &mut graph.get("trim").unwrap(), 0);
+        graph.get("trim").unwrap().link(0, &mut graph.get("pts").unwrap(), 0);
+        graph.get("pts").unwrap().link(0, &mut graph.get("out").unwrap(), 0);
+        {
+            let mut sink = graph.get("out").unwrap();
+            sink.set_sample_rate(encoder.rate());
+            sink.set_sample_format(encoder.format());
+            sink.set_channel_layout(encoder.channel_layout());
+        }
         graph.validate()?;
+        if encoder.frame_size() > 0 {
+            graph.get("out").unwrap().sink().set_frame_size(encoder.frame_size());
+        }
 
-        Ok(Self {
-            decoders,
-            graph,
-            encoder,
-        })
+        let mut out = output.add_stream(codec)?;
+        out.set_parameters(&encoder);
+        out.set_time_base(encoder.time_base());
+        let output_index = out.index();
+        Ok(Some(Self { decoders, graph, encoder, output_index }))
+    }
+
+    fn packet(&mut self, id: usize, packet: &Packet, output: &mut Output) -> Result<()> {
+        let Some(decoder) = self.decoders.get_mut(&id) else { return Ok(()); };
+        decoder.send_packet(packet)?;
+        self.drain_decoder(id, output)
+    }
+
+    fn drain_decoder(&mut self, id: usize, output: &mut Output) -> Result<()> {
+        let mut frame = frame::Audio::empty();
+        while self.decoders.get_mut(&id).unwrap().receive_frame(&mut frame).is_ok() {
+            self.graph.get(&format!("audio_{id}")).unwrap().source().add(&frame)?;
+            self.drain_graph(output)?;
+            frame = frame::Audio::empty();
+        }
+        Ok(())
+    }
+
+    fn drain_graph(&mut self, output: &mut Output) -> Result<()> {
+        let time_base = self.graph.get("out").unwrap().sink().time_base();
+        let mut frame = frame::Audio::empty();
+        while self.graph.get("out").unwrap().sink().frame(&mut frame).is_ok() {
+            if let Some(pts) = frame.pts() {
+                frame.set_pts(Some(pts.rescale(time_base, self.encoder.time_base())));
+            }
+            self.encoder.send_frame(&frame)?;
+            write_packets(&mut self.encoder, self.output_index, output)?;
+            frame = frame::Audio::empty();
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, output: &mut Output) -> Result<()> {
+        let ids: Vec<_> = self.decoders.keys().copied().collect();
+        for id in ids {
+            self.decoders.get_mut(&id).unwrap().send_eof()?;
+            self.drain_decoder(id, output)?;
+            self.graph.get(&format!("audio_{id}")).unwrap().source().flush()?;
+        }
+        self.drain_graph(output)?;
+        self.encoder.send_eof()?;
+        write_packets(&mut self.encoder, self.output_index, output)
     }
 }

@@ -35,6 +35,8 @@ pub struct GUI {
     previous_playback_seconds: f64,
     duration_seconds: f64,
     timeline_seeking: bool,
+
+    export_byte_text: String,
 }
 
 impl GUI {
@@ -53,6 +55,7 @@ impl GUI {
             previous_playback_seconds: 0.,
             duration_seconds: 0.,
             timeline_seeking: false,
+            export_byte_text: Default::default(),
         }
     }
 }
@@ -108,20 +111,60 @@ impl eframe::App for GUI {
                     let remaining = (next_boundary - position).max(0.0);
 
                     ctx.request_repaint_after(
-                        Duration::from_secs_f64(remaining)
+                        Duration::from_secs_f64(remaining) // schedule repaint for the case that trim_end is at EOF 
                     );
                 }
             }
         }
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            if ui.button("Open File").clicked() {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    if let Some(path) = path.to_str() {
-                        self.open_file(ctx, path);
+            ui.horizontal(|ui| {
+                if ui.button("Open File").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                        if let Some(path) = path.to_str() {
+                            self.open_file(ctx, path);
+                        }
                     }
                 }
-            }
+
+
+                if let Some(media) = self.media.as_mut() {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.button("Export").clicked() {
+                                // Handle click
+                            }
+
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.export_byte_text).hint_text("e.g. 20 MB"),
+                            );
+                            ui.label("Size:");
+
+                            if response.changed() {
+                                media.edit_config.max_bytes = |input: &str| -> Option<u128> {
+                                    let input = input.trim();
+                                    let split = input.find(|c: char| !c.is_ascii_digit())?;
+
+                                    let number: u128 = input[..split].parse().ok()?;
+                                    let unit = input[split..].trim().to_ascii_lowercase();
+
+                                    let multiplier = match unit.as_str() {
+                                        "" | "b" | "byte" | "bytes" => 1,
+                                        "kb" => 1_000,
+                                        "mb" => 1_000_000,
+                                        "gb" => 1_000_000_000,
+                                        _ => return None,
+                                    };
+
+                                    number.checked_mul(multiplier)
+                                }(&self.export_byte_text);
+                                debug!(media.edit_config.max_bytes);
+                            }
+                        },
+                    );
+                }
+            });
         });
 
         egui::TopBottomPanel::bottom("timeline")
