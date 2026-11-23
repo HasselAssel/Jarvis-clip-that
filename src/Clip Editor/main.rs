@@ -6,6 +6,7 @@
 use crate::egui::GUI;
 
 mod egui;
+mod edit;
 mod playback;
 mod frame_converter;
 mod wgpu;
