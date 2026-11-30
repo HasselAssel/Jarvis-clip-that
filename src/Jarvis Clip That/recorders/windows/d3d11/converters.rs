@@ -11,9 +11,7 @@ use crate::recorders::traits::Converter;
 use crate::recorders::windows::d3d11::env::EnvD3D11;
 use crate::recorders::windows::d3d11::sources::AcquiredFrame;
 
-pub struct BgraToNv12Converter {
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
+struct Converter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     nv12_desc: D3D11_TEXTURE2D_DESC,
@@ -22,23 +20,15 @@ pub struct BgraToNv12Converter {
     input_height: u32,
 }
 
-
-impl BgraToNv12Converter {
-    pub fn new((input_width, input_height): (u32, u32), (output_width, output_height): (u32, u32), env: &<Self as Converter>::Env<'_>) -> Result<Self> {
+impl Converter {
+    fn new(
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        (output_width, output_height): (u32, u32),
+    ) -> Result<Self> {
         if input_width == 0 || input_height == 0 {
             bail!("input dimensions must be nonzero, got {}x{}", input_width, input_height);
         }
-
-        if output_width == 0 || output_height == 0 {
-            bail!("output dimensions must be nonzero, got {}x{}", output_width, output_height);
-        }
-
-        if output_width % 2 != 0 || output_height % 2 != 0 {
-            bail!("NV12 output dimensions must be even, got {}x{}", output_width, output_height);
-        }
-
-        let video_device: ID3D11VideoDevice = env.device.cast()?;
-        let video_context: ID3D11VideoContext = env.context.cast()?;
 
         let vp_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -130,14 +120,49 @@ impl BgraToNv12Converter {
         };
 
         Ok(Self {
-            video_device,
-            video_context,
             enumerator,
             processor,
             nv12_desc,
 
             input_width,
             input_height,
+        })
+    }
+}
+
+pub struct BgraToNv12Converter {
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    
+    converter: Option<Converter>,
+    output_width: u32,
+    output_height: u32,
+}
+
+
+impl BgraToNv12Converter {
+    pub fn new(
+        (output_width, output_height): (u32, u32),
+        env: &<Self as Converter>::Env<'_>,
+    ) -> Result<Self> {
+        if output_width == 0 || output_height == 0 {
+            bail!("output dimensions must be nonzero, got {}x{}", output_width, output_height);
+        }
+
+        if output_width % 2 != 0 || output_height % 2 != 0 {
+            bail!("NV12 output dimensions must be even, got {}x{}", output_width, output_height);
+        }
+
+        let video_device: ID3D11VideoDevice = env.device.cast()?;
+        let video_context: ID3D11VideoContext = env.context.cast()?;
+
+        Ok(Self {
+            video_device,
+            video_context,
+
+            converter: None
+            output_width,
+            output_height,
         })
     }
 }
@@ -152,10 +177,6 @@ impl Converter for BgraToNv12Converter {
         input: Self::Input<'_>,
         env: &Self::Env<'_>
     ) -> Result<Self::Output<'_>> {
-        if input.is_none() {
-            return Ok(None)
-        }
-
         let Some(input) = input else {
             return Ok(None);
         };
@@ -176,19 +197,19 @@ impl Converter for BgraToNv12Converter {
             bail!("expected DXGI_FORMAT_B8G8R8A8_UNORM, got {:?}", input_desc.Format);
         }
 
-        if input_desc.Width != self.input_width || input_desc.Height != self.input_height { // todo: resolution change for example if monitor changes i think?
-            bail!(
-                "input resolution changed: converter expects {}x{}, texture is {}x{}",
-                self.input_width, self.input_height, input_desc.Width, input_desc.Height
-            );
-        }
-
         if input_desc.ArraySize != 1 {
             bail!("expected a single input texture, got array size {}", input_desc.ArraySize);
         }
 
         if input_desc.SampleDesc.Count != 1 {
             bail!("multisampled input textures are unsupported; sample count is {}", input_desc.SampleDesc.Count);
+        }
+
+        let converter = {
+            if self.converter.as_ref().is_none_or(|c| input_desc.Width != c.input_width || input_desc.Height != c.input_height) {
+                self.converter = Some(Converter::new(&self.video_device, &self.video_context)?)
+            }
+            self.converter.as_ref().unwrap()
         }
 
         let mut tex_nv12 = None;
@@ -215,7 +236,7 @@ impl Converter for BgraToNv12Converter {
         unsafe {
             self.video_device.CreateVideoProcessorInputView(
                 texture_bgra,
-                &self.enumerator,
+                converter.enumerator,
                 &in_view_desc,
                 Some(&mut input_view),
             )?;
