@@ -4,6 +4,13 @@ use ffmpeg_next::{codec, decoder, encoder, filter, format, frame, media, Packet,
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::format::context::Output;
 use ffmpeg_next::Rescale;
+use crate::debug;
+
+fn stream_bit_rate(stream: &Stream) -> usize {
+    unsafe {
+        (*stream.parameters().as_ptr()).bit_rate.max(0) as usize
+    }
+}
 
 pub struct EditConfig {
     pub main_video_stream: Option<usize>,
@@ -34,16 +41,65 @@ impl EditConfig {
         if !start.is_finite() || start < 0.0 || end.is_some_and(|e| !e.is_finite() || e <= start) {
             bail!("Invalid trim range");
         }
+        let input_duration = input.duration() as f64 / ffmpeg_next::ffi::AV_TIME_BASE as f64;
+        let duration = end.unwrap_or(input_duration).min(input_duration) - start;
+
+        let original_video_bit_rate = self.main_video_stream
+            .and_then(|id| input.stream(id))
+            .map(|s| stream_bit_rate(&s))
+            .filter(|&rate| rate > 0);
+
+        let original_audio_bit_rate = input.streams()
+            .filter(|s| {
+                s.parameters().medium() == media::Type::Audio 
+                && stream_volumes.get(&s.index()).copied().unwrap_or(1.0) * global_volume != 0.0
+            })
+            .map(|s| stream_bit_rate(&s))
+            .max()
+            .filter(|&rate| rate > 0);
+
+        let total_bit_rate = self.max_bytes.and_then(|bytes| {
+            bytes
+                .saturating_mul(8)
+                .saturating_mul(95)
+                .saturating_div(100)
+                .checked_div(duration.ceil() as u128)
+                .map(|rate| rate.min(usize::MAX as u128) as usize)
+        });
+
+        let original_total = original_video_bit_rate.unwrap_or(0).saturating_add(original_audio_bit_rate.unwrap_or(0));
+
+        let factor = match total_bit_rate {
+            Some(total) if total < original_total => total as f64 / original_total as f64,
+            _ => 1.0,
+        };
+
+        let video_bit_rate = original_video_bit_rate.map(|r| (r as f64 * factor) as usize);
+        let audio_bit_rate = original_audio_bit_rate.map(|r| (r as f64 * factor) as usize);
 
         let mut video = self.main_video_stream.map(|id| -> Result<_> {
             let stream = input.stream(id).ok_or_else(|| anyhow!("Video stream not found"))?;
             if stream.parameters().medium() != media::Type::Video {
                 bail!("Selected stream is not video");
             }
-            VideoProcessor::new(&stream, output, start, end)
+            VideoProcessor::new(
+                &stream,
+                output,
+                start,
+                end,
+                debug!(video_bit_rate),
+            )
         }).transpose()?;
 
-        let mut audio = AudioMixer::new(&input, output, &stream_volumes, global_volume, start, end)?;
+        let mut audio = AudioMixer::new(
+            &input,
+            output,
+            &stream_volumes,
+            global_volume,
+            start,
+            end,
+            debug!(audio_bit_rate),
+        )?;
         if video.is_none() && audio.is_none() {
             return Ok(());
         }
@@ -108,7 +164,13 @@ struct VideoProcessor {
 }
 
 impl VideoProcessor {
-    fn new(stream: &Stream, output: &mut Output, start: f64, end: Option<f64>) -> Result<Self> {
+    fn new(
+        stream: &Stream,
+        output: &mut Output,
+        start: f64,
+        end: Option<f64>,
+        bit_rate: Option<usize>,
+    ) -> Result<Self> {
         let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
             .decoder().video()?;
         decoder.set_packet_time_base(stream.time_base());
@@ -125,6 +187,9 @@ impl VideoProcessor {
         encoder.set_time_base(stream.time_base());
         if use_global_header(output) {
             encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        if let Some(bit_rate) = bit_rate {
+            encoder.set_bit_rate(bit_rate);
         }
         let encoder = encoder.open_as(codec)?;
         let mut out = output.add_stream(codec)?;
@@ -182,6 +247,7 @@ impl AudioMixer {
         global_volume: f32,
         start: f64,
         end: Option<f64>,
+        bit_rate: Option<usize>,
     ) -> Result<Option<Self>> {
         let streams: Vec<_> = input.streams()
             .filter(|s| {
@@ -200,10 +266,12 @@ impl AudioMixer {
         encoder.set_rate(first_decoder.rate() as i32);
         encoder.set_format(first_decoder.format());
         encoder.set_channel_layout(first_decoder.channel_layout());
-        encoder.set_bit_rate(first_decoder.bit_rate());
         encoder.set_time_base((1, first_decoder.rate() as i32));
         if use_global_header(output) {
             encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        if let Some(bit_rate) = bit_rate {
+            encoder.set_bit_rate(bit_rate);
         }
         let encoder = encoder.open_as(codec)?;
 
