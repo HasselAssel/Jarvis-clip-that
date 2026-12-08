@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZero;
 use std::time::{Duration, Instant};
-use rodio::{DeviceSinkBuilder, Player, Source};
 
-use anyhow::Result;
 use anyhow::bail;
+use anyhow::Result;
 use ffmpeg_next::{decoder, Rational, Rescale};
 use ffmpeg_next::codec::context::Context;
 use ffmpeg_next::codec::Parameters;
@@ -12,14 +12,14 @@ use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame::Audio;
 use ffmpeg_next::frame::Video;
 use ffmpeg_next::media::Type;
-use std::num::NonZero;
+use rodio::{DeviceSinkBuilder, Player, Source};
 use tokio::select;
-use tokio::sync::watch;
 use tokio::sync::mpsc;
-use crate::debug;
+use tokio::sync::watch;
 
-use crate::frame_converter::VideoConverter;
+use crate::debug;
 use crate::frame_converter::AudioConverter;
+use crate::frame_converter::VideoConverter;
 use crate::wgpu::VideoTexture;
 
 #[derive(Clone, Debug)]
@@ -252,6 +252,8 @@ pub struct MediaInfo {
     pub audio_streams: Vec<(usize, Parameters, Rational, u32)>, // index, params, tb, rate
     pub stream_metadata: HashMap<usize, HashMap<String, String>>,
 
+    pub path: String,
+
     pub duration: Duration,
 }
 
@@ -315,6 +317,7 @@ impl MediaDecoder {
                 video_streams,
                 audio_streams,
                 stream_metadata,
+                path: path.to_owned(),
                 duration,
             }
         ))

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, Select, Sender};
 use ffmpeg_next::{codec, Packet, Rational};
 use ffmpeg_next::encoder::find_by_name;
@@ -46,9 +46,7 @@ fn create_start_recorder(config: Config, retention_secs: i64, creation_moment: M
                         monitor,
                         &env
                     )?;
-                    let input_dims = source.get_dims().context("no duplication in the source")?;
                     let converter = BgraToNv12Converter::new(
-                        input_dims,
                         (video_config.width, video_config.height),
                         &env
                     )?;

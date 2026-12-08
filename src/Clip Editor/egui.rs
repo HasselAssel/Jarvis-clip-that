@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe;
 use eframe::egui;
@@ -7,10 +10,10 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 
 use crate::debug;
+use crate::edit::EditConfig;
 use crate::playback::{MediaInfo, PlaybackCommand, PlaybackManager, PlaybackState};
 use crate::wgpu::VideoTexture;
 use crate::wgpu::VideoTextureHandle;
-use crate::edit::EditConfig;
 
 struct Media {
     video_textures: Vec<(usize, VideoTextureHandle)>,
@@ -20,6 +23,13 @@ struct Media {
     edit_config: EditConfig,
     stream_volumes: HashMap<usize, f32>,
     stream_muted: HashMap<usize, bool>,
+}
+
+struct ProgressBar {
+    title: String,
+    percent_2_decimals: Arc<AtomicU32>,
+    done: Arc<AtomicU8>,
+    finished_at: Option<Instant>,
 }
 
 pub struct GUI {
@@ -37,6 +47,8 @@ pub struct GUI {
     timeline_seeking: bool,
 
     export_byte_text: String,
+
+    progress_bars: Vec<ProgressBar>,
 }
 
 impl GUI {
@@ -55,7 +67,8 @@ impl GUI {
             previous_playback_seconds: 0.,
             duration_seconds: 0.,
             timeline_seeking: false,
-            export_byte_text: Default::default(),
+            export_byte_text: String::new(),
+            progress_bars: Vec::new(),
         }
     }
 }
@@ -127,24 +140,89 @@ impl eframe::App for GUI {
                     }
                 }
 
-
-                if let Some(media) = self.media.as_mut() {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if let Some(media) = self.media.as_mut() {
                             if ui.button("Export").clicked() {
-                                // Handle click
+                                let percent_2_decimals = Arc::new(AtomicU32::new(0));
+                                let done = Arc::new(AtomicU8 ::new(2)); // 0 -> error, 1 -> success, else -> nothing
+                                let progress_bar = ProgressBar {
+                                    title: "Export".to_string(),
+                                    percent_2_decimals: percent_2_decimals.clone(),
+                                    done: done.clone(),
+                                    finished_at: None,
+                                };
+
+                                self.progress_bars.push(progress_bar);
+
+                                let edit_config = media.edit_config.clone();
+                                let media_path = media.media_info.path.clone();
+                                let global_volume = if !self.global_muted {self.global_volume} else {0.};
+                                let stream_volumes = media.stream_volumes.iter()
+                                    .map(|(&key, &value)| {
+                                        let multiplier = if media.stream_muted.get(&key).copied().unwrap_or(false) {
+                                            0.0
+                                        } else {
+                                            1.0
+                                        };
+                                        (key, value * multiplier)
+                                    }).collect::<HashMap<_, _>>();
+
+                                thread::spawn(move || {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("Export Video")
+                                        .set_file_name("export.mp4")
+                                        .add_filter("MP4 Video", &["mp4"])
+                                        .save_file()
+                                    {
+                                        if let Ok(mut output) = ffmpeg_next::format::output(&path){
+                                            if let Ok(mut input) = ffmpeg_next::format::input(&media_path) {
+                                                if let Err(e) = edit_config.edit(
+                                                    &mut input,
+                                                    &mut output,
+                                                    &stream_volumes,
+                                                    global_volume,
+                                                    percent_2_decimals,
+                                                ) {
+                                                    eprintln!("Export failed: {e:#}");
+                                                }
+                                            }
+                                        }
+                                        done.store(1, Ordering::Relaxed);
+                                        debug!(path);
+                                    } else {
+                                        done.store(0, Ordering::Relaxed);
+                                    }
+                                });
                             }
 
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.export_byte_text).hint_text("e.g. 20 MB"),
-                            );
-                            ui.label("Size:");
+                            let invalid = !self.export_byte_text.trim().is_empty() && media.edit_config.target_bytes.is_none();
+
+                            let response = egui::Frame::new()
+                                .stroke(if invalid {
+                                    egui::Stroke::new(1.5_f32, egui::Color32::RED)
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .corner_radius(4.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.export_byte_text)
+                                            .hint_text("e.g. 20 MB")
+                                            .desired_width(80.0)
+                                            .frame(false),
+                                    )
+                                })
+                                .inner;
+                            ui.label("Targeted File Size:");
 
                             if response.changed() {
-                                media.edit_config.max_bytes = |input: &str| -> Option<u128> {
+                                media.edit_config.target_bytes = |input: &str| -> Option<u128> {
                                     let input = input.trim();
-                                    let split = input.find(|c: char| !c.is_ascii_digit())?;
+                                    let split = input
+                                        .find(|c: char| !c.is_ascii_digit())
+                                        .unwrap_or(input.len());
 
                                     let number: u128 = input[..split].parse().ok()?;
                                     let unit = input[split..].trim().to_ascii_lowercase();
@@ -159,11 +237,52 @@ impl eframe::App for GUI {
 
                                     number.checked_mul(multiplier)
                                 }(&self.export_byte_text);
-                                debug!(media.edit_config.max_bytes);
+                                debug!(media.edit_config.target_bytes);
                             }
-                        },
-                    );
-                }
+                        }
+
+                        self.progress_bars.retain_mut(|bar| {
+                            match bar.done.load(Ordering::Relaxed) {
+                                0 | 1 => {
+                                    let finished_at = bar.finished_at.get_or_insert_with(Instant::now);
+
+                                    finished_at.elapsed() < Duration::from_secs(3)
+                                }
+                                _ => true,
+                            }
+                        });
+
+                        for bar in &self.progress_bars {
+                            let percent_2_decimals = bar.percent_2_decimals.load(Ordering::Relaxed);
+                            let done = bar.done.load(Ordering::Relaxed);
+
+                            match done {
+                                0 => {
+                                    ui.colored_label(egui::Color32::RED, "Failed");
+                                }
+                                1 => {
+                                    ui.colored_label(egui::Color32::GREEN, "Done");
+                                }
+                                _ => {
+                                    ui.add(
+                                        egui::ProgressBar::new(percent_2_decimals as f32 / 10000.0)
+                                            .desired_width(100.0)
+                                            .desired_height(14.0)
+                                            .show_percentage()
+                                            .animate(true),
+                                    );
+                                }
+                            }
+
+                            ui.label(&bar.title);
+                            ui.separator();
+                        }
+                        
+                        if !self.progress_bars.is_empty() {
+                            ctx.request_repaint_after(Duration::from_millis(50));
+                        }
+                    }
+                );
             });
         });
 
@@ -478,7 +597,7 @@ impl eframe::App for GUI {
                                     egui::pos2(x, rect.bottom()),
                                 ],
                                 egui::Stroke::new(
-                                    2.0,
+                                    2.0_f32,
                                     egui::Color32::GOLD,
                                 ),
                             );
@@ -633,7 +752,7 @@ impl eframe::App for GUI {
                             egui::pos2(playhead_x, seek_rect.bottom()),
                             egui::pos2(playhead_x, ui.min_rect().bottom()),
                         ],
-                        egui::Stroke::new(2.0, color),
+                        egui::Stroke::new(2.0_f32, color),
                     );
 
                     // Playhead marker.
@@ -816,8 +935,14 @@ impl eframe::App for GUI {
 
                         egui::Frame::new()
                             .inner_margin(4)
-                            .stroke(egui::Stroke::new(2.0, border_color))
+                            .stroke(egui::Stroke::new(2.0_f32, border_color))
                             .show(ui, |ui| {
+                                let size = egui::vec2(width - 12.0, height - 12.0);
+
+                                if size.min_elem() <= 0. {
+                                    return;
+                                }
+
                                 let response = ui.add(
                                     egui::Image::new((
                                         texture_handle.id,

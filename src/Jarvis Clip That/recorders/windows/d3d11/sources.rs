@@ -47,17 +47,6 @@ impl SourceD3d11 {
             frame_info,
         })
     }
-
-    pub fn get_dims(&self) -> Option<(u32, u32)> {
-        let desc = unsafe {
-            self.duplication.as_ref()?.GetDesc()
-        };
-
-        let width = desc.ModeDesc.Width;
-        let height = desc.ModeDesc.Height;
-
-        Some((width, height))
-    }
 }
 
 impl Source for SourceD3d11 {

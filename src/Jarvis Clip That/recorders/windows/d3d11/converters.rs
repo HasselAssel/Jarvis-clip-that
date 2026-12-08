@@ -11,7 +11,7 @@ use crate::recorders::traits::Converter;
 use crate::recorders::windows::d3d11::env::EnvD3D11;
 use crate::recorders::windows::d3d11::sources::AcquiredFrame;
 
-struct Converter {
+struct ScaledConverter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     nv12_desc: D3D11_TEXTURE2D_DESC,
@@ -20,10 +20,11 @@ struct Converter {
     input_height: u32,
 }
 
-impl Converter {
+impl ScaledConverter {
     fn new(
-        video_device: ID3D11VideoDevice,
-        video_context: ID3D11VideoContext,
+        video_device: &ID3D11VideoDevice,
+        video_context: &ID3D11VideoContext,
+        (input_width, input_height): (u32, u32),
         (output_width, output_height): (u32, u32),
     ) -> Result<Self> {
         if input_width == 0 || input_height == 0 {
@@ -119,6 +120,14 @@ impl Converter {
             MiscFlags: 0,
         };
 
+        unsafe {
+            video_context.VideoProcessorSetStreamAutoProcessingMode(
+                &processor,
+                0,
+                false,
+            );
+        }
+
         Ok(Self {
             enumerator,
             processor,
@@ -134,7 +143,7 @@ pub struct BgraToNv12Converter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     
-    converter: Option<Converter>,
+    converter: Option<ScaledConverter>,
     output_width: u32,
     output_height: u32,
 }
@@ -160,7 +169,7 @@ impl BgraToNv12Converter {
             video_device,
             video_context,
 
-            converter: None
+            converter: None,
             output_width,
             output_height,
         })
@@ -207,22 +216,26 @@ impl Converter for BgraToNv12Converter {
 
         let converter = {
             if self.converter.as_ref().is_none_or(|c| input_desc.Width != c.input_width || input_desc.Height != c.input_height) {
-                self.converter = Some(Converter::new(&self.video_device, &self.video_context)?)
+                self.converter = Some(ScaledConverter::new(
+                    &self.video_device,
+                    &self.video_context,
+                    (input_desc.Width, input_desc.Height),
+                    (self.output_width, self.output_height),
+                )?)
             }
             self.converter.as_ref().unwrap()
-        }
+        };
 
         let mut tex_nv12 = None;
         unsafe {
-            let res = env.device.CreateTexture2D(&self.nv12_desc, None, Some(&mut tex_nv12));
+            let res = env.device.CreateTexture2D(&converter.nv12_desc, None, Some(&mut tex_nv12));
             if let Err(e) = res {
-                debug!(e);
-                println!("Device removed reason: {:?}", env.device.GetDeviceRemovedReason());
+                let _ = debug!("Error: {}, Device removed reason: {:?}", e, env.device.GetDeviceRemovedReason());
             }
         };
         let tex_nv12 = tex_nv12.ok_or_else(|| anyhow!("Can't create Texture"))?;
 
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        const IN_VIEW_DESC: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
@@ -236,14 +249,14 @@ impl Converter for BgraToNv12Converter {
         unsafe {
             self.video_device.CreateVideoProcessorInputView(
                 texture_bgra,
-                converter.enumerator,
-                &in_view_desc,
+                &converter.enumerator,
+                &IN_VIEW_DESC,
                 Some(&mut input_view),
             )?;
         }
         let input_view = input_view.ok_or_else(|| anyhow!("idk bro"))?;
 
-        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        const OUT_VIEW_DESC: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_VPOV {
@@ -255,8 +268,8 @@ impl Converter for BgraToNv12Converter {
         unsafe {
             self.video_device.CreateVideoProcessorOutputView(
                 &tex_nv12,
-                &self.enumerator,
-                &out_view_desc,
+                &converter.enumerator,
+                &OUT_VIEW_DESC,
                 Some(&mut output_view),
             )?;
         }
@@ -273,7 +286,7 @@ impl Converter for BgraToNv12Converter {
         }];
         let blit_result = unsafe {
             self.video_context.VideoProcessorBlt(
-                &self.processor,
+                &converter.processor,
                 &output_view,
                 0,
                 &streams,
