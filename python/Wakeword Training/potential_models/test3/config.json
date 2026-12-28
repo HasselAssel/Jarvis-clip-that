@@ -1,0 +1,124 @@
+{
+  "training": {
+    "root": "data/datasets",
+    "models_dir": "data/models",
+    "model_name": "test3",
+    "epochs": 10,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "batch_counts": {
+      "positive": 32,
+      "hard_negative": 32,
+      "speech_negative": 48,
+      "noise": 8,
+      "sound_events": 8
+    },
+    "steps_per_epoch": null,
+    "validation_fraction": 0.15,
+    "num_workers": 2,
+    "seed": 67,
+    "device": null,
+    "threshold": 0.5,
+    "resume": true,
+    "checkpoint_every_batches": 100
+  },
+  "augmentation": {
+    "sample_rate": 16000,
+    "window_seconds": 2.5,
+    "clean_probability": 0.15,
+    "speed_probability": 0.5,
+    "speed_range": [
+      0.65,
+      1.5
+    ],
+    "pitch_probability": 0.3,
+    "pitch_semitones": [
+      -3.0,
+      3.0
+    ],
+    "extend_probability": 0.5,
+    "max_gap_seconds": 0.15,
+    "rir_probability": 0.4,
+    "noise_probability": 0.65,
+    "snr_db": [
+      0.0,
+      40.0
+    ],
+    "background_speech_probability": 0.25,
+    "impulse_probability": 0.35,
+    "impulse_repeat_probability": 0.25,
+    "impulse_duration_seconds": [
+      0.08,
+      1.0
+    ],
+    "impulse_snr_db": [
+      -3.0,
+      25.0
+    ],
+    "filter_probability": 0.35,
+    "highpass_hz": [
+      30.0,
+      180.0
+    ],
+    "lowpass_hz": [
+      3000.0,
+      7600.0
+    ],
+    "gain_probability": 0.8,
+    "rms_dbfs": [
+      -40.0,
+      -12.0
+    ],
+    "compression_probability": 0.2,
+    "compression_threshold_dbfs": [
+      -32.0,
+      -12.0
+    ],
+    "compression_ratio": [
+      1.5,
+      4.0
+    ],
+    "clipping_probability": 0.05,
+    "clipping_peak_fraction": [
+      0.55,
+      0.98
+    ]
+  },
+  "features": {
+    "sample_rate": 16000,
+    "n_fft": 512,
+    "win_length": 400,
+    "hop_length": 160,
+    "n_mels": 40,
+    "f_min": 20.0,
+    "f_max": 7600.0,
+    "power": 2.0,
+    "center": false,
+    "normalized": false,
+    "norm": null,
+    "mel_scale": "htk",
+    "log_epsilon": 1e-10
+  },
+  "model_class": "WakeWordModel",
+  "trainable_parameters": 38193,
+  "device": "cpu",
+  "effective_learning_rate": 0.001,
+  "train_files": {
+    "positive": 26755,
+    "hard_negative": 36736,
+    "speech_negative": 8500,
+    "noise": 2704,
+    "sound_events": 1700,
+    "rir": 230
+  },
+  "validation_files": {
+    "positive": 4701,
+    "hard_negative": 6424,
+    "speech_negative": 1500,
+    "noise": 477,
+    "sound_events": 300,
+    "rir": 40
+  },
+  "batches_per_epoch": 1148,
+  "batch_size": 128
+}

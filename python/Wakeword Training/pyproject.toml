@@ -1,13 +1,45 @@
 [project]
 name = "wakeword-training"
 version = "0.1.0"
-description = "Add your description here"
+description = "Wakeword Training"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12,<3.13"
+
 dependencies = [
-    "huggingface-hub>=2.7.0",
-    "numpy>=2.5.5",
-    "piper-tts>=1.9.1",
-    "scipy>=1.18.1",
-    "tqdm>=4.70.1",
+    "openwakeword",
+    "piper-tts>=1.9.1,<2",
+    "huggingface-hub>=1.2.0",
+    "numpy>=1.26,<2",
+    "scipy>=1.12,<1.17",
+    "tqdm>=4.64,<5",
+    "torch==2.8.0",
+    "torchaudio==2.8.0",
+    "torchinfo",
+    "torchmetrics",
+    "speechbrain==1.0.3",
+    "audiomentations",
+    "torch-audiomentations",
+    "mutagen",
+    "acoustics",
+    "pronouncing",
+    "deep-phonemizer==0.0.19",
+    "pyyaml",
+    "onnx",
+    "matplotlib>=3.11.2",
+    "sounddevice>=0.5.6",
 ]
+
+[tool.uv]
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+[tool.uv.sources]
+openwakeword = { git = "https://github.com/dscripka/openWakeWord.git", rev = "368c03716d1e92591906a84949bc477f3a834455" }
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
