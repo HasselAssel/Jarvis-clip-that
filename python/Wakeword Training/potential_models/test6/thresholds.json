@@ -1,0 +1,9 @@
+{
+  "epoch": 5,
+  "target_fpr": 0.001,
+  "threshold": 0.9660125970840454,
+  "recall": 0.939522097695073,
+  "false_positive_rate": 0.0009117848187827673,
+  "validation_positives": 4729,
+  "validation_negatives": 8774
+}
