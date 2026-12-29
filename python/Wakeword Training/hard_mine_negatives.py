@@ -18,8 +18,8 @@ from training_data import filter_long_positives, split_datasets
 logger = logging.getLogger(__name__)
 
 CONFIG = {
-    "model_dir": "data/models/test4",
-    "output_dir": "data/datasets/mined_negatives/test4",
+    "model_dir": "data/models/test5",
+    "output_dir": "data/datasets/mined_negatives/test5",
     "categories": ["hard_negative", "speech_negative", "noise", "sound_events"],
     "threshold": None,
     "candidates_per_file": 4,  # One clean window, three normally augmented.
@@ -30,7 +30,7 @@ CONFIG = {
     "gain_db": (-2.0, 2.0),
     "shift_seconds": 0.04,
     "noise_snr_db": (35.0, 45.0),
-    "seed": 67*2,
+    "seed": 67*3,
     "device": "cpu",
     "torch_threads": 8,
 }

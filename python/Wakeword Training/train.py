@@ -6,6 +6,7 @@ from math import ceil
 from pathlib import Path
 import matplotlib
 
+import numpy as np
 import torch
 from torch import nn
 from tqdm import tqdm
@@ -22,15 +23,15 @@ logger = logging.getLogger(__name__)
 CONFIG = {
     "root": "data/datasets",
     "models_dir": "data/models",
-    "model_name": "test5",
-    "initial_model": "data/models/test4/best.pt",
+    "model_name": "test6",
+    "initial_model": "data/models/test5/best.pt",
     "epochs": 5,
     "learning_rate": 1e-4,
     "weight_decay": 1e-4,
     "batch_counts": BATCH_COUNTS,
     "mined_negatives": {
         "enabled": True,
-        "directory": "mined_negatives/test4",
+        "directory": "mined_negatives/test5",
         "batch_counts": {
             "speech_negative": 32,
             "mined_negative": 16,
@@ -39,9 +40,10 @@ CONFIG = {
     "steps_per_epoch": None,
     "validation_fraction": 0.15,
     "num_workers": 4,
-    "seed": 67,
+    "seed": 67*67,
     "device": None,
     "threshold": 0.5,
+    "target_fpr": 0.001,
     "resume": True,
     "checkpoint_every_batches": 100,
 }
@@ -187,11 +189,73 @@ def train_epoch(model, loader, criterion, optimizer, device, state,
             break
 
 
+def find_optimal_threshold(labels, scores, target_fpr):
+    if not 0 <= target_fpr <= 1:
+        raise ValueError("target_fpr must be between 0 and 1.")
+
+    labels = np.asarray(labels, dtype=bool)
+    scores = np.asarray(scores, dtype=np.float64)
+
+    if labels.shape != scores.shape or labels.ndim != 1:
+        raise ValueError("Expected one score per validation label.")
+    if not np.isfinite(scores).all():
+        raise ValueError("Validation scores contain non-finite values.")
+
+    positives = int(labels.sum())
+    negatives = len(labels) - positives
+    if not positives or not negatives:
+        raise ValueError("Threshold optimization requires both classes.")
+
+    order = np.argsort(scores)[::-1]
+    scores, labels = scores[order], labels[order]
+
+    # Evaluate each distinct score, including all samples tied at that score.
+    ends = np.flatnonzero(np.r_[scores[:-1] != scores[1:], True])
+    tp = np.cumsum(labels, dtype=np.int64)[ends]
+    fp = ends + 1 - tp
+    recall = tp / positives
+    fpr = fp / negatives
+    valid = np.flatnonzero(fpr <= target_fpr)
+
+    result = {
+        "target_fpr": float(target_fpr),
+        "threshold": None,
+        "recall": 0.0,
+        "false_positive_rate": 0.0,
+        "validation_positives": positives,
+        "validation_negatives": negatives,
+    }
+
+    if len(valid):
+        best = valid[np.argmax(recall[valid])]
+        if tp[best] > 0:
+            result.update(
+                threshold=float(scores[ends[best]]),
+                recall=float(recall[best]),
+                false_positive_rate=float(fpr[best]),
+            )
+
+    return result
+
+
+def write_thresholds(directory, operating_point, epoch):
+    path = directory / "thresholds.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps({"epoch": epoch, **operating_point}, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+    logger.info("Saved optimal threshold to %s", path)
+
+
 @torch.inference_mode()
-def validate(model, loader, criterion, device, threshold, should_stop):
+def validate(model, loader, criterion, device, threshold, should_stop,
+             target_fpr=0.001):
     model.eval()
     total_loss, total_samples = 0.0, 0
     tp, fp, positives, negatives = 0, 0, 0, 0
+    all_scores, all_labels = [], []
 
     for features, labels in tqdm(loader, desc="Validation", leave=False):
         if should_stop():
@@ -206,8 +270,12 @@ def validate(model, loader, criterion, device, threshold, should_stop):
         total_loss += loss.item() * labels.numel()
         total_samples += labels.numel()
 
-        predicted = logits.sigmoid() >= threshold
+        scores = logits.sigmoid()
+        predicted = scores >= threshold
         actual = labels.bool()
+
+        all_scores.extend(scores.cpu().reshape(-1).tolist())
+        all_labels.extend(actual.cpu().reshape(-1).tolist())
 
         tp += (predicted & actual).sum().item()
         fp += (predicted & ~actual).sum().item()
@@ -219,7 +287,23 @@ def validate(model, loader, criterion, device, threshold, should_stop):
 
     recall = tp / positives
     false_positive_rate = fp / negatives
+    optimal = find_optimal_threshold(all_labels, all_scores, target_fpr)
+
+    if optimal["threshold"] is None:
+        logger.warning(
+            "No threshold achieves positive recall at target FPR %.3f%%.",
+            100 * target_fpr,
+        )
+    else:
+        logger.info(
+            "Optimal threshold: %.8f | Recall: %.2f%% | FPR: %.3f%% "
+            "(target <= %.3f%%)",
+            optimal["threshold"], 100 * optimal["recall"],
+            100 * optimal["false_positive_rate"], 100 * target_fpr,
+        )
+
     return {
+        "optimal_threshold": optimal,
         "loss": total_loss / total_samples,
         "accuracy": (tp + negatives - fp) / total_samples,
         "recall": recall,
@@ -230,6 +314,8 @@ def validate(model, loader, criterion, device, threshold, should_stop):
 
 def train(config=CONFIG):
     config = dict(config)
+    if not 0 <= config["target_fpr"] <= 1:
+        raise ValueError("target_fpr must be between 0 and 1.")
     mined = config["mined_negatives"]
 
     if mined["enabled"]:
@@ -360,7 +446,22 @@ def train(config=CONFIG):
         write_history(model_dir, state["history"])
 
         if state["epoch"] > config["epochs"]:
-            logger.info("Training already completed. Increase epochs to continue.")
+            logger.info("Training already completed. Evaluating saved best model.")
+            if not output_path.is_file():
+                raise FileNotFoundError(f"No best model found at {output_path}")
+
+            model.load_state_dict(
+                torch.load(output_path, map_location="cpu", weights_only=True)
+            )
+            metrics = validate(
+                model, val_loader, criterion, device, config["threshold"],
+                should_stop, target_fpr=config["target_fpr"],
+            )
+            if metrics is not None:
+                best_epoch = min(
+                    state["history"], key=lambda row: row["validation_loss"]
+                )["epoch"] if state["history"] else None
+                write_thresholds(model_dir, metrics["optimal_threshold"], best_epoch)
             return
 
         while state["epoch"] <= config["epochs"] and not should_stop():
@@ -376,7 +477,8 @@ def train(config=CONFIG):
                 break
 
             metrics = validate(
-                model, val_loader, criterion, device, config["threshold"], should_stop
+                model, val_loader, criterion, device, config["threshold"],
+                should_stop, target_fpr=config["target_fpr"],
             )
             if metrics is None:
                 break
@@ -394,6 +496,7 @@ def train(config=CONFIG):
             if metrics["loss"] < state["best_val_loss"]:
                 state["best_val_loss"] = metrics["loss"]
                 atomic_save(model.state_dict(), output_path)
+                write_thresholds(model_dir, metrics["optimal_threshold"], state["epoch"])
                 logger.info(f"Saved best model to {output_path}")
 
             state["history"].append({
