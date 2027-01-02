@@ -82,7 +82,7 @@ fn main() {
 
     let save_sound = app_config.keybinds.save_clip_sound_file
         .and_then(|file| fs::read(file).ok())
-        .and_then(|buffer|
+        .map(|buffer|
             Some((
                 Arc::from(buffer),
                 app_config.keybinds.save_clip_sound_volume.unwrap_or(1.)
@@ -100,21 +100,18 @@ fn main() {
     });
 
     #[cfg(target_os = "windows")]
-    {
+    if let Some((codec, include_tree)) = app_config.windows_watch_processes {
         let cmd_send_clone = cmd_send.clone();
         thread::spawn(move || {
-            if let Some((codec, include_tree)) = app_config.windows_watch_processes {
-                let watcher = WasApiProcessWatcher::new(codec, include_tree, cmd_send_clone).expect("Can't create watcher");
-                watcher.start().expect("Watcher Panicked");
-            }
+            let watcher = WasApiProcessWatcher::new(codec, include_tree, cmd_send_clone).expect("Can't create watcher");
+            watcher.start().expect("Watcher Panicked");
         });
     }
 
-    while let Ok(action) = action_receiver.recv() {
-        match action {
-            Action::SaveClip => {
-                cmd_send.send(FactoryCommands::Save).unwrap();
-                if let Ok(FactoryResponse::Save(save)) = resp_recv.recv() {
+    thread::spawn(move || {
+        while let Ok(response) = resp_recv.recv() {
+            match response {
+                FactoryResponse::Save(save) => {
                     match saver.save(save) {
                         Ok(path) => {
                             if let Some((save_sound_buffer, save_sound_volume)) = save_sound.clone() {
@@ -137,6 +134,14 @@ fn main() {
                         }
                     }
                 }
+            }
+        }
+    });
+
+    while let Ok(action) = action_receiver.recv() {
+        match action {
+            Action::SaveClip => {
+                cmd_send.send(FactoryCommands::Save).unwrap();
             }
         }
     }
