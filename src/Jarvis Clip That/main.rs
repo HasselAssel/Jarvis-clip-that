@@ -9,6 +9,7 @@ use rodio::{Decoder, DeviceSinkBuilder, Player};
 use crate::config::AppConfig;
 use crate::key_listener::KeyListener;
 use crate::recorders::factory::{Factory, FactoryCommands, FactoryResponse};
+use crate::action::{Action, ActionDispatcher};
 #[cfg(target_os = "linux")]
 use crate::recorders::linux::test::test;
 #[cfg(target_os = "windows")]
@@ -22,6 +23,7 @@ mod save;
 mod key_listener;
 mod config;
 mod timing;
+mod action;
 
 
 #[derive(Parser)]
@@ -87,32 +89,10 @@ fn main() {
             ))
     );
 
-    let cmd_send_k = cmd_send.clone();
-    key_listener.register_shortcut(keys, move || {
-        cmd_send_k.send(FactoryCommands::Save).unwrap();
-        let FactoryResponse::Save(save) = resp_recv.recv().unwrap(); {
-            match saver.save(save) {
-                Ok(path) => {
-                    if let Some((save_sound_buffer, save_sound_volume)) = save_sound.clone() {
-                        thread::spawn(move || {
-                            let source = Decoder::new(Cursor::new(save_sound_buffer))?;
-                            let mut stream = DeviceSinkBuilder::open_default_sink()?;
-                            stream.log_on_drop(false);
-                            let player = Player::connect_new(stream.mixer());
-                            player.append(source);
-                            player.set_volume(save_sound_volume);
-                            player.sleep_until_end();
-                            Ok::<(), anyhow::Error>(())
-                        });
-                    }
+    let (action_dispatcher, action_receiver) = ActionDispatcher::new();
 
-                    println!("Saved clip to {:?}", path);
-                }
-                Err(err) => {
-                    debug!(err);
-                }
-            }
-        }
+    key_listener.register_shortcut(keys, move || {
+        action_dispatcher.dispatch(Action::SaveClip);
     });
 
     thread::spawn(move || {
@@ -120,10 +100,44 @@ fn main() {
     });
 
     #[cfg(target_os = "windows")]
-    if let Some((codec, include_tree)) = app_config.windows_watch_processes {
-        let watcher = WasApiProcessWatcher::new(codec, include_tree, cmd_send).expect("Can't create watcher");
-        watcher.start().expect("Watcher Panicked");
+    {
+        let cmd_send_clone = cmd_send.clone();
+        thread::spawn(move || {
+            if let Some((codec, include_tree)) = app_config.windows_watch_processes {
+                let watcher = WasApiProcessWatcher::new(codec, include_tree, cmd_send_clone).expect("Can't create watcher");
+                watcher.start().expect("Watcher Panicked");
+            }
+        });
     }
 
-    thread::park();
+    while let Ok(action) = action_receiver.recv() {
+        match action {
+            Action::SaveClip => {
+                cmd_send.send(FactoryCommands::Save).unwrap();
+                if let Ok(FactoryResponse::Save(save)) = resp_recv.recv() {
+                    match saver.save(save) {
+                        Ok(path) => {
+                            if let Some((save_sound_buffer, save_sound_volume)) = save_sound.clone() {
+                                thread::spawn(move || {
+                                    let source = Decoder::new(Cursor::new(save_sound_buffer))?;
+                                    let mut stream = DeviceSinkBuilder::open_default_sink()?;
+                                    stream.log_on_drop(false);
+                                    let player = Player::connect_new(stream.mixer());
+                                    player.append(source);
+                                    player.set_volume(save_sound_volume);
+                                    player.sleep_until_end();
+                                    Ok::<(), anyhow::Error>(())
+                                });
+                            }
+
+                            println!("Saved clip to {:?}", path);
+                        }
+                        Err(err) => {
+                            debug!(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
